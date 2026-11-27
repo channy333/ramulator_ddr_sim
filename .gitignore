@@ -74,3 +74,24 @@ sweep_log.txt
 /results/
 /.cap_refresh_backups/
 /.cap_restore_backups/
+
+# Experiment outputs and model weights
+/results/
+/examples/results/
+/workloads/gpt2/models/
+
+# Local dependencies and generated binaries
+/tools/gem5/
+/gpt2_export_venv/
+/ramulator2-venv/
+/.venv/
+/gpt2_cpu_port/bin/
+/ramulator_gem5_starter/bin/
+build/
+__pycache__/
+*.pyc
+*.so
+
+# Generated CAP backup snapshots
+/.cap_refresh_backups/
+/.cap_restore_backups/

@@ -45,6 +45,8 @@ class ControllerBase : public IController, public Implementation {
   void reset_stats() override;
 
  protected:
+  friend class DDR5SameBankRefresh;
+
   ControllerBase(const ConfigNode& config, Implementation* parent)
       : Implementation(config, "controller", "ControllerBase", parent) {
   }

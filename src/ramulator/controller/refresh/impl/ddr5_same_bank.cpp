@@ -1,4 +1,7 @@
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <string>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -29,12 +32,77 @@ class DDR5SameBankRefresh : public IRefreshManager, public Implementation {
   size_t m_next_bank = 0;
   std::vector<std::vector<AddrVec_t>> m_rank_targets;
 
+  static constexpr int BA_COUNT = 4;
+  std::string m_policy;
+  int m_max_gap_slots = 5;
+  int m_bank_level = -1;
+  std::array<Clk_t, BA_COUNT> m_last_slot{};
+  std::array<bool, BA_COUNT> m_refreshed{};
+  std::array<uint64_t, BA_COUNT> m_admitted{};
+
+  bool can_choose(int chosen) const {
+    if (m_refreshed[chosen] || m_event - m_last_slot[chosen] > m_max_gap_slots) {
+      return false;
+    }
+    // Earliest-deadline order is feasible iff each remaining BA fits in its slot.
+    std::array<Clk_t, BA_COUNT - 1> deadlines{};
+    size_t count = 0;
+    for (int ba = 0; ba < BA_COUNT; ++ba) {
+      if (ba != chosen && !m_refreshed[ba]) {
+        deadlines[count++] = m_last_slot[ba] + m_max_gap_slots;
+      }
+    }
+    std::sort(deadlines.begin(), deadlines.begin() + count);
+    for (size_t offset = 0; offset < count; ++offset) {
+      if (m_event + 1 + static_cast<Clk_t>(offset) > deadlines[offset]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  int choose_bank() const {
+    std::array<uint64_t, BA_COUNT> score{};
+    if (m_policy == "history" || m_policy == "hybrid") {
+      score = m_admitted;
+    }
+    if (m_policy == "queue" || m_policy == "hybrid") {
+      const auto count_pending = [&](ReqBuffer& buffer) {
+        for (const auto& req : buffer) {
+          ++score.at(req.addr_vec[m_bank_level]);
+        }
+      };
+      count_pending(m_ctrl->m_read_buffer);
+      count_pending(m_ctrl->m_write_buffer);
+      count_pending(m_ctrl->m_active_buffer);
+    }
+    int best = -1;
+    for (int ba = 0; ba < BA_COUNT; ++ba) {
+      if (can_choose(ba) && (best < 0 || score[ba] < score[best] ||
+          (score[ba] == score[best] && m_last_slot[ba] < m_last_slot[best]))) {
+        best = ba;
+      }
+    }
+    if (best < 0) {
+      throw std::runtime_error("DDR5SameBank: no feasible BA under refresh gap constraint");
+    }
+    return best;
+  }
+
   Clk_t due(Clk_t event) const {
     // Absolute rational deadlines avoid truncation drift (9375/8 is fractional).
     return (event * m_nrefi + m_divisor - 1) / m_divisor;
   }
 
   void init() override {
+    RAMULATOR_PARSE_PARAM(m_policy, std::string, "policy").default_val("rr");
+    RAMULATOR_PARSE_PARAM(m_max_gap_slots, int, "max_gap_slots").default_val(5);
+    if (m_policy != "rr" && m_policy != "queue" && m_policy != "history" && m_policy != "hybrid") {
+      throw std::runtime_error("DDR5SameBank: policy must be rr, queue, history or hybrid");
+    }
+    if (m_max_gap_slots < 4 || m_max_gap_slots > 7) {
+      throw std::runtime_error("DDR5SameBank: max_gap_slots must be in [4, 7]");
+    }
     m_ctrl = cast_parent<ControllerBase>();
     const auto& info = *m_ctrl->m_device.m_spec;
     if (info.standard_name != "DDR5") {
@@ -77,12 +145,39 @@ class DDR5SameBankRefresh : public IRefreshManager, public Implementation {
     if (m_rank_targets.empty()) {
       throw std::runtime_error("DDR5SameBank: no ranks found");
     }
+    if (m_policy != "rr" && (m_rank_targets.size() != 1 || banks_per_bg != BA_COUNT)) {
+      throw std::runtime_error("Adaptive DDR5SameBank expects one rank and four BA values");
+    }
+    m_bank_level = bank_level;
+    for (int ba = 0; ba < BA_COUNT; ++ba) {
+      m_last_slot[ba] = ba + 1 - BA_COUNT;
+    }
     m_next_due = due(m_event);
+  }
+
+  void on_enqueue(const Request& req) override {
+    if (m_policy == "history" || m_policy == "hybrid") {
+      ++m_admitted.at(req.addr_vec[m_bank_level]);
+    }
   }
 
   void tick() override {
     if (m_ctrl->m_clk < m_next_due) {
       return;
+    }
+    if (m_policy != "rr") {
+      // A refresh must be issued within its nominal slot. A pending request at
+      // this point would invalidate the slot-based bound on actual coverage.
+      if (m_ctrl->m_priority_buffer.size() != 0) {
+        throw std::runtime_error("DDR5SameBank: maintenance remained queued past its refresh slot");
+      }
+      if ((m_event - 1) % BA_COUNT == 0) {
+        m_refreshed.fill(false);
+      }
+      m_next_bank = choose_bank();
+      m_refreshed[m_next_bank] = true;
+      m_last_slot[m_next_bank] = m_event;
+      m_admitted.fill(0);
     }
     for (const auto& rank : m_rank_targets) {
       auto address = rank[m_next_bank];

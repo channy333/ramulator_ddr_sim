@@ -7,7 +7,10 @@
 # Regenerate:   python -m ramulator codegen
 ###############################################################################
 from ramulator.components import Component
+from ramulator.param import Param
 
 
 class DDR5SameBank(Component):
     impl = "DDR5SameBank"
+    policy = Param(str, default='rr')
+    max_gap_slots = Param(int, default=5)

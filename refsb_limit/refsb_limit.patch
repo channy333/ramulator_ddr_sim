@@ -1,0 +1,276 @@
+diff --git a/gpt2_kv_traffic/gem5_kv_se.py b/gpt2_kv_traffic/gem5_kv_se.py
+index 7e43205..ba8e605 100644
+--- a/gpt2_kv_traffic/gem5_kv_se.py
++++ b/gpt2_kv_traffic/gem5_kv_se.py
+@@ -27,6 +27,9 @@ p.add_argument("--decode-steps", type=int, required=True)
+ p.add_argument("--prefetch", choices=("none", "l1", "l2", "both"), default="l1")
+ p.add_argument("--refresh", choices=("allbank", "refsb", "off"), default="allbank")
+ p.add_argument("--refresh-probe", action="store_true", help="Record issued decode requests and REFsb")
++p.add_argument("--refsb-policy", choices=("rr", "queue", "history", "hybrid"), default="rr")
++p.add_argument("--refsb-max-gap", type=int, choices=range(4, 8), default=5)
++p.add_argument("--energy-trace", action="store_true", help="Write DRAMPower metadata for the decode ROI")
+ args = p.parse_args()
+ 
+ sys.path[:0] = [str(args.root / "python"), str(args.cache_kit)]
+@@ -40,6 +43,11 @@ if args.decode_steps < 1:
+ if args.refresh_probe and args.refresh != "refsb":
+     p.error("--refresh-probe requires --refresh refsb")
+ 
++if args.refsb_policy != "rr" and (args.refresh != "refsb" or args.refresh_probe):
++    p.error("Adaptive REFsb requires --refresh refsb with the full command trace")
++if args.energy_trace and args.refresh_probe:
++    p.error("--energy-trace uses the full command trace")
++
+ dram = ramulator.dram.DDR5(org_preset="DDR5_16Gb_x8", timing_preset="DDR5_4800AN", rank=1)
+ org, timing = dram.resolve()
+ refresh_class = {"allbank": "AllBank", "refsb": "DDR5SameBank", "off": "NoRefresh"}[args.refresh]
+@@ -57,10 +65,13 @@ if args.refresh_probe:
+ else:
+     plugins = [ramulator.controller_plugin.CmdTraceRecorder(path=str(out / "commands.csv"))]
+ 
++refresh_manager = getattr(ramulator.refresh_manager, refresh_class)
++refresh = (refresh_manager(policy=args.refsb_policy, max_gap_slots=args.refsb_max_gap)
++           if args.refsb_policy != "rr" else refresh_manager())
+ controller = ramulator.controller.GenericDDR(
+     dram=dram,
+     scheduler=ramulator.scheduler.FRFCFS(),
+-    refresh_manager=getattr(ramulator.refresh_manager, refresh_class)(),
++    refresh_manager=refresh,
+     row_policy=ramulator.row_policy.Open(),
+     addr_mapper=ramulator.addr_mapper.RoBaRaCoCh(),
+     controller_plugins=plugins,
+@@ -130,6 +141,7 @@ if end_tick is None:
+     raise RuntimeError("Workload exited before completing decode")
+ metadata = {
+     "schema_version": 1, "cpu": "o3", "prefetch": args.prefetch, "refresh": args.refresh,
++    "refsb_policy": args.refsb_policy, "refsb_max_gap_slots": args.refsb_max_gap,
+     "timing_preset": "DDR5_4800AN", "tck_ps": timing["tCK_ps"], "org": org,
+     "dram_prefetch": dram.internal_prefetch_size,
+     "address_mapper": "RoBaRaCoCh", "channel_mapper": "CacheLineInterleave",
+@@ -149,3 +161,14 @@ if args.refresh_probe:
+         "nREFI": timing["nREFI"],
+     }
+ (out / "kv_run.json").write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
++if args.energy_trace:
++    from energy_common import metadata_from_dram, write_json
++
++    begin_tick = starts[2]
++    roi = {"begin_tick": begin_tick, "end_tick": end_tick,
++           "ticks": end_tick - begin_tick, "seconds": (end_tick - begin_tick) / 1e12}
++    energy_meta = metadata_from_dram(dram, refresh=args.refresh, cpu="o3", root=args.root)
++    energy_meta.update(completed=True, roi=roi, timing_preset="DDR5_4800AN",
++                       refsb_policy=args.refsb_policy, refsb_max_gap_slots=args.refsb_max_gap)
++    write_json(out / "roi.json", roi)
++    write_json(out / "energy_run.json", energy_meta)
+diff --git a/gpt2_kv_traffic/run_kv_traffic.py b/gpt2_kv_traffic/run_kv_traffic.py
+index 9cd000e..83938da 100644
+--- a/gpt2_kv_traffic/run_kv_traffic.py
++++ b/gpt2_kv_traffic/run_kv_traffic.py
+@@ -44,10 +44,17 @@ def main():
+     p.add_argument("--refresh", choices=("allbank", "refsb", "off"), default="allbank")
+     p.add_argument("--refresh-probe", action="store_true",
+                    help="Profile KV request timing with the existing REFsb policy")
++    p.add_argument("--refsb-policy", choices=("rr", "queue", "history", "hybrid"), default="rr")
++    p.add_argument("--refsb-max-gap", type=int, choices=range(4, 8), default=5)
++    p.add_argument("--energy-trace", action="store_true")
+     p.add_argument("--dry-run", action="store_true")
+     args = p.parse_args()
+     if args.refresh_probe and args.refresh != "refsb":
+         p.error("--refresh-probe requires --refresh refsb")
++    if args.refsb_policy != "rr" and (args.refresh != "refsb" or args.refresh_probe):
++        p.error("Adaptive REFsb requires --refresh refsb with the full command trace")
++    if args.energy_trace and args.refresh_probe:
++        p.error("--energy-trace uses the full command trace")
+ 
+     root, out = args.root.resolve(), args.outdir.resolve()
+     gem5 = (args.gem5 or root / "tools/gem5/build/X86/gem5.opt").resolve()
+@@ -100,6 +107,11 @@ def main():
+                    "--decode-steps", str(steps), "--prefetch", args.prefetch, "--refresh", args.refresh]
+             if args.refresh_probe:
+                 cmd.append("--refresh-probe")
++            if args.refsb_policy != "rr":
++                cmd.extend(["--refsb-policy", args.refsb_policy,
++                            "--refsb-max-gap", str(args.refsb_max_gap)])
++            if args.energy_trace:
++                cmd.append("--energy-trace")
+             print(shlex.join(cmd), flush=True)
+             if args.dry_run:
+                 continue
+@@ -121,6 +133,7 @@ def main():
+                 continue
+             summary = analyze(run)
+             print(format_summary(summary), flush=True)
++            summary["refsb_policy"] = args.refsb_policy
+             summary["tokens_source"] = str(tokens)
+             summary["input_repeated"] = source_length < length
+             summaries.append(summary)
+diff --git a/src/ramulator/controller/controller_base.cpp b/src/ramulator/controller/controller_base.cpp
+index 46f1087..5bbe3ca 100755
+--- a/src/ramulator/controller/controller_base.cpp
++++ b/src/ramulator/controller/controller_base.cpp
+@@ -181,6 +181,7 @@ bool ControllerBase::send(Request& req) {
+     return false;
+   }
+   m_next_req_id++;
++  m_refresh->on_enqueue(req);
+ 
+   if (req.type_id == Request::Type::Read) {
+     s_num_read_reqs++;
+diff --git a/src/ramulator/controller/controller_base.h b/src/ramulator/controller/controller_base.h
+index 390980d..6bbdf7b 100755
+--- a/src/ramulator/controller/controller_base.h
++++ b/src/ramulator/controller/controller_base.h
+@@ -46,6 +46,8 @@ class ControllerBase : public IController, public Implementation {
+   void reset_stats() override;
+ 
+  protected:
++  friend class DDR5SameBankRefresh;
++
+   ControllerBase(const ConfigNode& config, Implementation* parent)
+       : Implementation(config, "controller", "ControllerBase", parent) {
+   }
+diff --git a/src/ramulator/controller/refresh/i_refresh_manager.h b/src/ramulator/controller/refresh/i_refresh_manager.h
+index ede5903..da4ab6f 100755
+--- a/src/ramulator/controller/refresh/i_refresh_manager.h
++++ b/src/ramulator/controller/refresh/i_refresh_manager.h
+@@ -12,6 +12,9 @@ class IRefreshManager {
+   // Called every controller clock cycle to check if a refresh is due.
+   virtual void tick() = 0;
+ 
++  // A read or write was admitted to the DRAM scheduling buffers.
++  virtual void on_enqueue(const Request&) {}
++
+   // Whether the refresh schedule forbids `command` to `addr_vec` this cycle although the timing
+   // graph allows it, e.g. RFMpb in the pause between two REFpb sets (JESD239D §6.13).
+   virtual bool blocks(int command, const AddrVec_t& addr_vec) const {
+diff --git a/src/ramulator/controller/refresh/impl/ddr5_same_bank.cpp b/src/ramulator/controller/refresh/impl/ddr5_same_bank.cpp
+index d22391b..671e3e4 100755
+--- a/src/ramulator/controller/refresh/impl/ddr5_same_bank.cpp
++++ b/src/ramulator/controller/refresh/impl/ddr5_same_bank.cpp
+@@ -1,4 +1,7 @@
++#include <algorithm>
++#include <array>
+ #include <cstdint>
++#include <string>
+ #include <stdexcept>
+ #include <utility>
+ #include <vector>
+@@ -29,12 +32,77 @@ class DDR5SameBankRefresh : public IRefreshManager, public Implementation {
+   size_t m_next_bank = 0;
+   std::vector<std::vector<AddrVec_t>> m_rank_targets;
+ 
++  static constexpr int BA_COUNT = 4;
++  std::string m_policy;
++  int m_max_gap_slots = 5;
++  int m_bank_level = -1;
++  std::array<Clk_t, BA_COUNT> m_last_slot{};
++  std::array<bool, BA_COUNT> m_refreshed{};
++  std::array<uint64_t, BA_COUNT> m_admitted{};
++
++  bool can_choose(int chosen) const {
++    if (m_refreshed[chosen] || m_event - m_last_slot[chosen] > m_max_gap_slots) {
++      return false;
++    }
++    // Earliest-deadline order is feasible iff each remaining BA fits in its slot.
++    std::array<Clk_t, BA_COUNT - 1> deadlines{};
++    size_t count = 0;
++    for (int ba = 0; ba < BA_COUNT; ++ba) {
++      if (ba != chosen && !m_refreshed[ba]) {
++        deadlines[count++] = m_last_slot[ba] + m_max_gap_slots;
++      }
++    }
++    std::sort(deadlines.begin(), deadlines.begin() + count);
++    for (size_t offset = 0; offset < count; ++offset) {
++      if (m_event + 1 + static_cast<Clk_t>(offset) > deadlines[offset]) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  int choose_bank() const {
++    std::array<uint64_t, BA_COUNT> score{};
++    if (m_policy == "history" || m_policy == "hybrid") {
++      score = m_admitted;
++    }
++    if (m_policy == "queue" || m_policy == "hybrid") {
++      const auto count_pending = [&](ReqBuffer& buffer) {
++        for (const auto& req : buffer) {
++          ++score.at(req.addr_vec[m_bank_level]);
++        }
++      };
++      count_pending(m_ctrl->m_read_buffer);
++      count_pending(m_ctrl->m_write_buffer);
++      count_pending(m_ctrl->m_active_buffer);
++    }
++    int best = -1;
++    for (int ba = 0; ba < BA_COUNT; ++ba) {
++      if (can_choose(ba) && (best < 0 || score[ba] < score[best] ||
++          (score[ba] == score[best] && m_last_slot[ba] < m_last_slot[best]))) {
++        best = ba;
++      }
++    }
++    if (best < 0) {
++      throw std::runtime_error("DDR5SameBank: no feasible BA under refresh gap constraint");
++    }
++    return best;
++  }
++
+   Clk_t due(Clk_t event) const {
+     // Absolute rational deadlines avoid truncation drift (9375/8 is fractional).
+     return (event * m_nrefi + m_divisor - 1) / m_divisor;
+   }
+ 
+   void init() override {
++    RAMULATOR_PARSE_PARAM(m_policy, std::string, "policy").default_val("rr");
++    RAMULATOR_PARSE_PARAM(m_max_gap_slots, int, "max_gap_slots").default_val(5);
++    if (m_policy != "rr" && m_policy != "queue" && m_policy != "history" && m_policy != "hybrid") {
++      throw std::runtime_error("DDR5SameBank: policy must be rr, queue, history or hybrid");
++    }
++    if (m_max_gap_slots < 4 || m_max_gap_slots > 7) {
++      throw std::runtime_error("DDR5SameBank: max_gap_slots must be in [4, 7]");
++    }
+     m_ctrl = cast_parent<ControllerBase>();
+     const auto& info = *m_ctrl->m_device.m_spec;
+     if (info.standard_name != "DDR5") {
+@@ -77,13 +145,40 @@ class DDR5SameBankRefresh : public IRefreshManager, public Implementation {
+     if (m_rank_targets.empty()) {
+       throw std::runtime_error("DDR5SameBank: no ranks found");
+     }
++    if (m_policy != "rr" && (m_rank_targets.size() != 1 || banks_per_bg != BA_COUNT)) {
++      throw std::runtime_error("Adaptive DDR5SameBank expects one rank and four BA values");
++    }
++    m_bank_level = bank_level;
++    for (int ba = 0; ba < BA_COUNT; ++ba) {
++      m_last_slot[ba] = ba + 1 - BA_COUNT;
++    }
+     m_next_due = due(m_event);
+   }
+ 
++  void on_enqueue(const Request& req) override {
++    if (m_policy == "history" || m_policy == "hybrid") {
++      ++m_admitted.at(req.addr_vec[m_bank_level]);
++    }
++  }
++
+   void tick() override {
+     if (m_ctrl->m_clk < m_next_due) {
+       return;
+     }
++    if (m_policy != "rr") {
++      // A refresh must be issued within its nominal slot. A pending request at
++      // this point would invalidate the slot-based bound on actual coverage.
++      if (m_ctrl->m_priority_buffer.size() != 0) {
++        throw std::runtime_error("DDR5SameBank: maintenance remained queued past its refresh slot");
++      }
++      if ((m_event - 1) % BA_COUNT == 0) {
++        m_refreshed.fill(false);
++      }
++      m_next_bank = choose_bank();
++      m_refreshed[m_next_bank] = true;
++      m_last_slot[m_next_bank] = m_event;
++      m_admitted.fill(0);
++    }
+     for (const auto& rank : m_rank_targets) {
+       auto address = rank[m_next_bank];
+       // Channel IDs are assigned during controller setup, after manager init.

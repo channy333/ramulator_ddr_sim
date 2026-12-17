@@ -37,6 +37,7 @@ target_sources(
   plugin/impl/cmd_trace_recorder.cpp
   plugin/impl/issued_command_validation_hook.cpp
   plugin/impl/rfm_manager.cpp
+  plugin/impl/kv_refresh_trace.cpp
   plugin/impl/para.cpp
   plugin/impl/oracle_rh.cpp
   plugin/impl/twice.cpp

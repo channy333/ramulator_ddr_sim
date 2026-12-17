@@ -181,6 +181,7 @@ bool ControllerBase::send(Request& req) {
     return false;
   }
   m_next_req_id++;
+  m_refresh->on_enqueue(req);
 
   if (req.type_id == Request::Type::Read) {
     s_num_read_reqs++;
